@@ -43,9 +43,10 @@
   .mono { font-family:ui-monospace,Menlo,Consolas,monospace; }
   pre { white-space:pre-wrap; word-break:break-all; margin:0; max-height:260px; overflow:auto;
         background:#0d1322; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12px; }
-  .toast { position:fixed; right:20px; bottom:20px; max-width:420px; display:grid; gap:8px; z-index:9; }
+  .toast { position:fixed; right:20px; bottom:20px; max-width:460px; display:grid; gap:8px; z-index:9; }
   .toast div { background:#223050; border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
   .toast .err { border-color:var(--bad); } .toast .ok { border-color:var(--ok); }
+  .toast .warn { border-color:var(--warn); }
   .kv { display:grid; grid-template-columns:auto 1fr; gap:3px 14px; font-size:13px; }
   .kv b { color:var(--mut); font-weight:600; }
   .uncertain-note { border-left:3px solid var(--warn); padding:8px 12px; background:rgba(241,185,68,.08);
@@ -55,7 +56,8 @@
 <body>
 <header>
   <h1>写入切流控制台</h1>
-  <span>现役节点：<span id="active" class="badge b-info">-</span></span>
+  <span>现役节点（实际路由）：<span id="active" class="badge b-info">-</span></span>
+  <span class="muted">最新决定号：<span id="epoch" class="badge b-mut mono">-</span></span>
   <span class="muted" id="clock"></span>
   <span style="flex:1"></span>
   <label class="muted"><input type="checkbox" id="autopoll" checked> 每 2 秒自动刷新</label>
@@ -65,6 +67,19 @@
   <section class="card">
     <h2>节点与切流（探测失败会保留旧路由；切流不打断在途写入，回执仍从原节点取）</h2>
     <div class="grid2" id="nodes"></div>
+  </section>
+
+  <section class="card">
+    <h2>切流决定与结果（每次操作一行；过期探测不会改动路由，实际路由只看"现役节点"）</h2>
+    <div style="overflow:auto"><table id="decisions">
+      <thead><tr><th>决定号</th><th>方向</th><th>结果</th><th>探测/过期说明</th><th>发起时路由</th><th>生效后路由</th><th>时间</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="uncertain-note" style="margin-top:12px; border-left-color:var(--info); background:rgba(74,163,255,.08)">
+      🔎 <b>并发切流语义</b>：每个请求拿到递增决定号；探测结束时若已存在更新的决定，本请求标记
+      <b>EXPIRED 已过期</b>且不写路由，接口返回 409 明确提示；<b>BLOCKED 探测失败</b>同样保持现役节点不变。
+      想复现交错：先给目标节点设 5 秒探测延迟，点"切换流量"后立刻在另一窗口点切回。
+    </p>
   </section>
 
   <section class="card">
@@ -112,14 +127,25 @@
 const $ = s => document.querySelector(s);
 function toast(msg, ok=true){
   const d = document.createElement('div');
-  d.className = ok ? 'ok' : 'err'; d.textContent = msg;
-  $('#toast').appendChild(d); setTimeout(()=>d.remove(), 6000);
+  d.className = ok === 'warn' ? 'warn' : (ok ? 'ok' : 'err');
+  d.textContent = msg;
+  $('#toast').appendChild(d); setTimeout(()=>d.remove(), 8000);
 }
 function fmt(ts){ return ts ? new Date(ts*1000).toLocaleTimeString('zh-CN',{hour12:false}) : '-'; }
 function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function statusBadge(s){
   const map = {ACKED:['b-ok','已回执 ACKED'], PENDING:['b-warn','待回执 PENDING'],
     TIMEOUT_UNCERTAIN:['b-bad','结果不确定 TIMEOUT'], FAILED:['b-bad','失败 FAILED']};
+  const [cls,label] = map[s] || ['b-mut',s];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+function decisionBadge(s){
+  const map = {
+    APPLIED:['b-ok','已生效 APPLIED'],
+    PROBING:['b-warn','探测中 PROBING'],
+    BLOCKED:['b-bad','探测失败 BLOCKED'],
+    EXPIRED:['b-bad','已过期 EXPIRED'],
+  };
   const [cls,label] = map[s] || ['b-mut',s];
   return `<span class="badge ${cls}">${label}</span>`;
 }
@@ -131,15 +157,32 @@ async function api(path, opts={}){
 }
 
 async function switchTo(target){
+  let r;
   try{
-    const r = await api('/api/switch', {method:'POST', body:JSON.stringify({target})});
-    toast(r.noop ? `目标 ${target} 已是现役节点` : `切流成功：${r.previous} → ${r.active}`);
-    await refresh();
-  }catch(e){ toast('切流被拦截，保持旧路由：'+e.message, false); await refresh(); }
+    r = await api('/api/switch', {method:'POST', body:JSON.stringify({target})});
+    if(r.noop){
+      toast(`目标 ${target} 已是现役：决定 #${r.decision_id} 已记录，并使更早的在途探测全部过期`);
+    }else{
+      toast(`切流成功（决定 #${r.decision_id}）：${r.previous} → ${r.active}，在途写入仍走原节点`);
+    }
+  }catch(e){
+    const d = e.data || {};
+    if(d.expired){
+      toast(`⚠️ 该切流请求已过期（决定 #${d.decision_id}）：探测期间出现了更新的决定 #${d.latest_decision_id}，现役节点仍为 ${d.active}，路由未被旧探测改动`, 'warn');
+    }else{
+      toast(`切流被拦截（决定 #${d.decision_id ?? '?'}）：探测失败，现役节点 ${d.active ?? ''} 保持不变 — ${e.message}`, false);
+    }
+  }
+  await refresh();
 }
 async function setFault(name, on){
   await api(`/api/nodes/${name}/fault`, {method:'POST', body:JSON.stringify({on})});
   toast(`节点 ${name} 健康故障注入：${on?'开启':'解除'}`); await refresh();
+}
+async function setProbeDelay(name, seconds){
+  await api(`/api/nodes/${name}/probe-delay`, {method:'POST', body:JSON.stringify({seconds})});
+  toast(`节点 ${name} 的健康探测延迟设为 ${seconds} 秒（${seconds ? '用于制造交错切流窗口' : '已恢复即时'}）`);
+  await refresh();
 }
 async function loadRecords(name){
   try{ $('#rec'+name).textContent = '加载中…';
@@ -175,6 +218,7 @@ async function refresh(){
   try{ s = await api('/api/status'); }catch(e){ return; }
   $('#clock').textContent = new Date(s.ts*1000).toLocaleString('zh-CN',{hour12:false});
   $('#active').textContent = s.active;
+  $('#epoch').textContent = '#' + (s.latest_decision_id ?? 0);
   $('#nodes').innerHTML = Object.entries(s.nodes).map(([name, h]) => {
     const d = s.drainage[name] || {};
     const isActive = name === s.active;
@@ -197,8 +241,23 @@ async function refresh(){
         <button class="danger" onclick="setFault('${esc(name)}', true)">注入健康故障</button>
         <button onclick="setFault('${esc(name)}', false)">解除故障</button>
       </div>
+      <div class="row muted" style="font-size:12px">
+        探测延迟（演练交错切流）：
+        <button onclick="setProbeDelay('${esc(name)}', 5)">设 5 秒</button>
+        <button onclick="setProbeDelay('${esc(name)}', 0)">恢复 0 秒</button>
+      </div>
     </div>`;
   }).join('');
+
+  $('#decisions tbody').innerHTML = (s.decisions || []).map(d => `<tr>
+    <td class="mono">#${d.id}${d.id === s.latest_decision_id ? ' <span class="badge b-info">最新</span>' : ''}</td>
+    <td>${esc(d.from_node)} → ${esc(d.target_node)}${d.noop ? ' <span class="badge b-mut">noop</span>' : ''}</td>
+    <td>${decisionBadge(d.status)}</td>
+    <td class="muted" style="max-width:420px">${esc(d.probe_detail || '—')}</td>
+    <td>${esc(d.route_before)}</td>
+    <td>${d.route_after ? esc(d.route_after) : '<span class="muted">未改动</span>'}</td>
+    <td class="muted">${fmt(d.finished_at || d.created_at)}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无切流决定</td></tr>';
 
   $('#writes tbody').innerHTML = s.writes.map(w => `<tr>
     <td class="mono">${esc(w.id.slice(0,8))}…</td>

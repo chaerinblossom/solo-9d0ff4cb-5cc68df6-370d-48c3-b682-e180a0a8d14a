@@ -25,6 +25,8 @@ DB_PATH = os.environ.get("BACKEND_DB", "/data/writes.db")
 
 # 故障开关是进程内瞬态，不需要落库。
 _fault_on = False
+# /healthz 人为延迟秒数（仅拖慢健康探测，不影响写入路径），用于演练交错切流。
+_probe_delay = 0.0
 # 正在慢回执中的请求 id -> asyncio.Event，用于 /writes/{id} 等待回执完成。
 _pending: dict[str, asyncio.Event] = {}
 
@@ -58,6 +60,9 @@ app = FastAPI(title=f"mock-write-backend-{NODE_NAME}", lifespan=lifespan)
 
 @app.get("/healthz")
 async def healthz() -> JSONResponse:
+    # 人为延迟只作用于健康探测，给并发切流演练制造"探测尚未结束"的窗口。
+    if _probe_delay > 0:
+        await asyncio.sleep(_probe_delay)
     if _fault_on:
         return JSONResponse(status_code=503, content={"node": NODE_NAME, "healthy": False})
     return JSONResponse(status_code=200, content={"node": NODE_NAME, "healthy": True})
@@ -70,6 +75,15 @@ async def control_fault(request: Request) -> dict[str, Any]:
     body = await request.json()
     _fault_on = bool(body.get("on", True))
     return {"node": NODE_NAME, "fault": _fault_on}
+
+
+@app.post("/control/probe-delay")
+async def control_probe_delay(request: Request) -> dict[str, Any]:
+    """设置 /healthz 的人为延迟秒数，0 表示恢复即时响应。body: {"seconds": 3.5}"""
+    global _probe_delay
+    body = await request.json()
+    _probe_delay = max(0.0, float(body.get("seconds", 0)))
+    return {"node": NODE_NAME, "probe_delay": _probe_delay}
 
 
 @app.post("/writes")
